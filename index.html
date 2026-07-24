@@ -607,6 +607,384 @@ header{position:sticky;top:52px;z-index:10;background:rgba(245,246,250,.96);back
   function setStatus(s,msg,type=''){s.textContent=msg;s.classList.remove('error','success'); if(type)s.classList.add(type)}
   function waitForImages(win){const images=[...win.document.images]; if(!images.length)return Promise.resolve({loaded:0,failed:0}); return Promise.all(images.map(img=>new Promise(resolve=>{if(img.complete&&img.naturalWidth>0){resolve(true);return;} img.onload=()=>resolve(true); img.onerror=()=>resolve(false)}))).then(results=>({loaded:results.filter(Boolean).length,failed:results.filter(x=>!x).length}))}
   function bindExport(builder,grid){const actions=$('.mockup-actions',builder), selector=$('#mockupDownloadFormat',builder), button=$('#downloadMockup',builder), status=statusEl(actions); button.onclick=async e=>{e.preventDefault();e.stopPropagation(); const layout=getLayout(grid); const count=layout.filter(x=>x.type==='widget').length; if(!count){alert('There are no widgets to export.');return;} button.disabled=true; try{if(selector.value==='html'){setStatus(status,'Preparing HTML...'); downloadText(buildExportHtml(layout,false),'Dashboard_Mockup_4_Columns.html','text/html'); setStatus(status,'HTML downloaded','success'); return;} setStatus(status,'Loading color images...'); const win=window.open('','_blank'); if(!win)throw new Error('The browser blocked the PDF window.'); win.document.open(); win.document.write(buildExportHtml(layout,true)); win.document.close(); await new Promise(resolve=>win.document.readyState==='complete'?resolve():win.addEventListener('load',resolve,{once:true})); const result=await waitForImages(win); await new Promise(resolve=>win.requestAnimationFrame(()=>win.requestAnimationFrame(resolve))); setStatus(status,result.failed?`${result.loaded} images loaded; ${result.failed} failed`:`${result.loaded} color images loaded`,result.failed?'error':'success'); win.focus(); win.print();}catch(err){console.error(err); setStatus(status,`Export error: ${err.message}`,'error'); alert(`The export could not be completed:\n${err.message}`)}finally{button.disabled=false}};}
+
+  /* === Dashboard Builder enhancements: editable titles, original names, autosave, delete and duplicate === */
+  (function installDashboardBuilderEnhancements(){
+    const ENHANCED_STORAGE_KEY = 'medalliaDashboardBuilderEnhancedStateV1';
+    const ENHANCED_STYLE_ID = 'dashboardBuilderEnhancementsStyleV1';
+
+    function ensureEnhancedStyles(){
+      if (document.getElementById(ENHANCED_STYLE_ID)) return;
+      const style = document.createElement('style');
+      style.id = ENHANCED_STYLE_ID;
+      style.textContent = `
+        .enhanced-title-row{display:flex;align-items:center;gap:8px;margin:14px 0 4px;}
+        .enhanced-title-row h3{margin:0!important;flex:1;min-width:0;font-size:18px;line-height:1.25;}
+        .enhanced-original-title{display:none;margin:0 0 10px;color:#6b7280;font-size:11px;font-style:italic;line-height:1.35;}
+        .enhanced-original-title strong{color:#4b5563;font-weight:800;}
+        .enhanced-edit-title,.enhanced-duplicate-widget,.enhanced-delete-widget{position:relative;z-index:5;flex:0 0 auto;cursor:pointer;}
+        .enhanced-edit-title{width:20px;height:20px;border:0;background:transparent;padding:0;display:inline-flex;align-items:center;justify-content:center;}
+        .enhanced-edit-title:hover{transform:scale(1.12);}
+        .enhanced-duplicate-widget{height:22px;min-width:33px;border:0;border-radius:999px;background:#16a34a;color:#fff;padding:0 7px;font-size:11px;font-weight:900;line-height:22px;}
+        .enhanced-duplicate-widget:hover{background:#15803d;transform:scale(1.06);}
+        .enhanced-delete-widget{width:22px;height:22px;border:0;border-radius:50%;background:#ef4444;color:#fff;font-size:14px;font-weight:900;line-height:1;display:inline-flex;align-items:center;justify-content:center;padding:0;}
+        .enhanced-delete-widget:hover{background:#dc2626;transform:scale(1.1);}
+        .enhanced-title-editor{width:100%;border:1px solid #2563eb;border-radius:6px;padding:4px 8px;font-size:18px;font-weight:700;color:#111827;background:#fff;outline:0;flex:1;min-width:0;}
+      `;
+      document.head.appendChild(style);
+    }
+
+    function bluePencilSvg(){
+      return `<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#2563EB" d="M3 17.25V21H6.75L17.81 9.94L14.06 6.19L3 17.25Z"></path><path fill="#2563EB" d="M20.71 7.04C21.1 6.65 21.1 6.02 20.71 5.63L18.37 3.29C17.98 2.9 17.35 2.9 16.96 3.29L15.13 5.12L18.88 8.87L20.71 7.04Z"></path></svg>`;
+    }
+
+    function selectedCountSnapshot(){
+      const counts = {};
+      $$('.card').forEach(card => {
+        const title = $('h2', card)?.textContent?.trim();
+        const qty = getQuantity(card);
+        if (title && qty > 0) counts[title] = qty;
+      });
+      return counts;
+    }
+
+    function getOriginalTitleFromWidget(widget){
+      return widget?.dataset?.originalTitle || widget?.dataset?.enhancedOriginalTitle || $('.enhanced-original-title', widget)?.dataset?.originalTitle || $('h3', widget)?.textContent?.trim() || '';
+    }
+
+    function updateOriginalTitleLabel(widget){
+      const h3 = $('h3', widget);
+      const label = $('.enhanced-original-title', widget);
+      if (!h3 || !label) return;
+      const original = getOriginalTitleFromWidget(widget);
+      const current = h3.textContent.trim();
+      label.dataset.originalTitle = original;
+      label.innerHTML = `<strong>Original module:</strong> ${escapeHtml(original)}`;
+      label.style.display = original && current && original !== current ? '' : 'none';
+    }
+
+    function enhanceWidget(widget){
+      if (!widget || !widget.classList.contains('mockup-widget')) return widget;
+      ensureEnhancedStyles();
+      if ($('.enhanced-title-editor', widget)) return widget;
+      let h3 = $('h3', widget);
+      if (!h3) return widget;
+      if (!widget.dataset.originalTitle) widget.dataset.originalTitle = h3.textContent.trim();
+      widget.dataset.enhancedOriginalTitle = widget.dataset.originalTitle;
+
+      $$('.enhanced-edit-title,.enhanced-duplicate-widget,.enhanced-delete-widget', widget).forEach(x => x.remove());
+
+      let row = $('.enhanced-title-row', widget);
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'enhanced-title-row';
+        h3.parentNode.insertBefore(row, h3);
+        row.appendChild(h3);
+      } else if (!row.contains(h3)) {
+        row.insertBefore(h3, row.firstChild);
+      }
+
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'enhanced-edit-title';
+      edit.title = 'Edit title';
+      edit.setAttribute('aria-label', 'Edit title');
+      edit.innerHTML = bluePencilSvg();
+
+      const duplicate = document.createElement('button');
+      duplicate.type = 'button';
+      duplicate.className = 'enhanced-duplicate-widget';
+      duplicate.title = 'Duplicate widget';
+      duplicate.setAttribute('aria-label', 'Duplicate widget');
+      duplicate.textContent = 'X2';
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'enhanced-delete-widget';
+      remove.title = 'Remove widget';
+      remove.setAttribute('aria-label', 'Remove widget');
+      remove.textContent = '✕';
+
+      row.appendChild(edit);
+      row.appendChild(duplicate);
+      row.appendChild(remove);
+
+      let original = $('.enhanced-original-title', widget);
+      if (!original) {
+        original = document.createElement('div');
+        original.className = 'enhanced-original-title';
+        row.after(original);
+      }
+      updateOriginalTitleLabel(widget);
+      return widget;
+    }
+
+    function widgetState(widget){
+      return {
+        type: 'widget',
+        originalTitle: getOriginalTitleFromWidget(widget),
+        customTitle: $('h3', widget)?.textContent?.trim() || '',
+        notes: $('.widget-notes', widget)?.value || '',
+        span: clamp(widget.dataset.columnSpan || 1, 1, 4, 1),
+        copyNumber: widget.dataset.copyNumber || '',
+        imageHtml: (function(){
+          const img = $('img', widget);
+          if (!img) return '';
+          const clone = img.cloneNode(true);
+          clone.removeAttribute('loading');
+          clone.removeAttribute('srcset');
+          clone.removeAttribute('sizes');
+          return clone.outerHTML;
+        })()
+      };
+    }
+
+    function applyWidgetState(widget, state){
+      if (!widget || !state) return widget;
+      if (state.originalTitle) {
+        widget.dataset.originalTitle = state.originalTitle;
+        widget.dataset.enhancedOriginalTitle = state.originalTitle;
+      }
+      enhanceWidget(widget);
+      const h3 = $('h3', widget);
+      if (h3) h3.textContent = state.customTitle || state.originalTitle || h3.textContent.trim();
+      const notes = $('.widget-notes', widget);
+      if (notes) notes.value = state.notes || '';
+      const span = clamp(state.span || 1, 1, 4, 1);
+      widget.dataset.columnSpan = String(span);
+      widget.style.gridColumn = `span ${span}`;
+      $$('.mockup-width-button', widget).forEach(btn => btn.classList.toggle('active', Number(btn.dataset.span) === span));
+      updateOriginalTitleLabel(widget);
+      return widget;
+    }
+
+    function createWidgetCloneFromTemplate(template, state, keepCopyLabel){
+      const clone = template.cloneNode(true);
+      $$('.enhanced-edit-title,.enhanced-duplicate-widget,.enhanced-delete-widget,.enhanced-title-editor', clone).forEach(x => x.remove());
+      if (!keepCopyLabel) {
+        $('.mockup-copy-number', clone)?.remove();
+        clone.dataset.copyNumber = '';
+      }
+      return applyWidgetState(clone, state);
+    }
+
+    function saveEnhancedState(){
+      const grid = $('#mockupGrid');
+      if (!grid) return;
+      const items = [...grid.children].filter(el => el.classList.contains('mockup-widget') || el.classList.contains('mockup-empty-space')).map(el => {
+        if (el.classList.contains('mockup-empty-space')) return { type: 'empty', span: clamp(el.dataset.columnSpan || 1, 1, 4, 1) };
+        return widgetState(el);
+      });
+      localStorage.setItem(ENHANCED_STORAGE_KEY, JSON.stringify({
+        version: 1,
+        selectedCounts: selectedCountSnapshot(),
+        filters: $('#filtersNotes')?.value || '',
+        items
+      }));
+    }
+
+    let saveTimer = null;
+    function saveEnhancedStateSoon(){
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveEnhancedState, 100);
+    }
+
+    function restoreEnhancedStateMerge(grid){
+      if (!grid || grid.dataset.enhancedRestored === '1') return;
+      const raw = localStorage.getItem(ENHANCED_STORAGE_KEY);
+      if (!raw) {
+        $$('.mockup-widget', grid).forEach(enhanceWidget);
+        grid.dataset.enhancedRestored = '1';
+        return;
+      }
+      let saved;
+      try { saved = JSON.parse(raw); } catch { saved = null; }
+      if (!saved || !Array.isArray(saved.items)) {
+        $$('.mockup-widget', grid).forEach(enhanceWidget);
+        grid.dataset.enhancedRestored = '1';
+        return;
+      }
+
+      const currentCounts = selectedCountSnapshot();
+      const previousCounts = saved.selectedCounts || {};
+      const currentWidgets = $$('.mockup-widget', grid);
+      const pool = new Map();
+      const templates = new Map();
+
+      currentWidgets.forEach(widget => {
+        enhanceWidget(widget);
+        const original = getOriginalTitleFromWidget(widget);
+        if (!original) return;
+        if (!pool.has(original)) pool.set(original, []);
+        pool.get(original).push(widget);
+        if (!templates.has(original)) templates.set(original, widget);
+      });
+
+      const rebuilt = [];
+      saved.items.forEach(item => {
+        if (item.type === 'empty') {
+          const empty = createEmptySpace();
+          empty.dataset.columnSpan = String(item.span || 1);
+          empty.style.gridColumn = `span ${item.span || 1}`;
+          rebuilt.push(empty);
+          return;
+        }
+        if (item.type !== 'widget') return;
+        const original = item.originalTitle || item.customTitle || '';
+        const list = pool.get(original);
+        let widget = list && list.length ? list.shift() : null;
+        if (!widget && templates.has(original)) widget = createWidgetCloneFromTemplate(templates.get(original), item, true);
+        if (!widget) return;
+        rebuilt.push(applyWidgetState(widget, item));
+      });
+
+      pool.forEach((list, original) => {
+        const extraAllowed = Math.max(0, (currentCounts[original] || 0) - (previousCounts[original] || 0));
+        list.slice(0, extraAllowed).forEach(widget => rebuilt.push(enhanceWidget(widget)));
+      });
+
+      grid.innerHTML = '';
+      rebuilt.forEach(el => grid.appendChild(el));
+      addEndDropZone(grid);
+      bindGridDragAndDrop(grid);
+      grid.dataset.enhancedRestored = '1';
+      const filters = $('#filtersNotes');
+      if (filters && typeof saved.filters === 'string' && !filters.value) filters.value = saved.filters;
+      saveEnhancedStateSoon();
+    }
+
+    function startInlineTitleEdit(widget){
+      enhanceWidget(widget);
+      const row = $('.enhanced-title-row', widget);
+      const h3 = $('h3', row);
+      if (!row || !h3) return;
+      const oldTitle = h3.textContent.trim();
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'enhanced-title-editor';
+      input.value = oldTitle;
+      h3.replaceWith(input);
+      input.focus();
+      input.select();
+      let done = false;
+      function finish(save){
+        if (done) return;
+        done = true;
+        const nextH3 = document.createElement('h3');
+        nextH3.textContent = save ? (input.value.trim() || oldTitle || getOriginalTitleFromWidget(widget)) : oldTitle;
+        input.replaceWith(nextH3);
+        enhanceWidget(widget);
+        updateOriginalTitleLabel(widget);
+        if (save) saveEnhancedStateSoon();
+      }
+      input.addEventListener('blur', () => finish(true), { once: true });
+      input.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+        if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      });
+    }
+
+    function duplicateEnhancedWidget(widget){
+      const state = widgetState(widget);
+      state.copyNumber = '';
+      const clone = createWidgetCloneFromTemplate(widget, state, false);
+      widget.after(clone);
+      saveEnhancedStateSoon();
+    }
+
+    makeWidget = function(card, copyNumber, totalCopies){
+      const widget=document.createElement('div');
+      widget.className='mockup-widget';
+      widget.draggable=true;
+      widget.dataset.layoutType='widget';
+      widget.dataset.columnSpan='1';
+      widget.dataset.copyNumber=totalCopies>1?String(copyNumber):'';
+      const img=$('.image-wrap img',card)?.outerHTML||'';
+      const title=$('h2',card)?.textContent?.trim()||'Untitled widget';
+      widget.dataset.originalTitle = title;
+      widget.innerHTML=`${totalCopies>1?`<div class="mockup-copy-number">Copy ${copyNumber} of ${totalCopies}</div>`:''}<div class="mockup-widget-layout-controls"><span class="mockup-drag-handle" title="Drag widget">⠿</span><span class="mockup-widget-layout-label">Width</span>${[1,2,3,4].map(n=>`<button type="button" class="mockup-width-button${n===1?' active':''}" data-span="${n}" title="Use ${n} column${n>1?'s':''}">${n}</button>`).join('')}</div>${img}<h3>${escapeHtml(title)}</h3><textarea class="widget-notes" placeholder="Add notes for implementation..."></textarea>`;
+      bindWidgetControls(widget);
+      enhanceWidget(widget);
+      return widget;
+    };
+
+    const originalCreateEmptySpace = createEmptySpace;
+    createEmptySpace = function(){
+      const empty = originalCreateEmptySpace();
+      empty.dataset.columnSpan = empty.dataset.columnSpan || '1';
+      return empty;
+    };
+
+    openMockupBuilder = function(){
+      const entries=selectedEntries();
+      const total=entries.reduce((s,x)=>s+x.quantity,0);
+      if(!total){alert('Select at least one widget');return;}
+      $('#mockupBuilder')?.remove();
+      const builder=document.createElement('div');
+      builder.id='mockupBuilder';
+      builder.innerHTML=`<div class="mockup-header"><h2>Dashboard Mockup Builder</h2><div class="mockup-actions"><select id="mockupDownloadFormat"><option value="html">HTML — editable layout</option><option value="pdf">PDF — images and notes</option></select><button id="downloadMockup" type="button">Download</button><button id="closeMockup" type="button">✕</button></div></div><div class="mockup-layout-toolbar"><div class="mockup-layout-toolbar-label"><strong>4-column dashboard layout</strong>Drag widgets or empty spaces. Use 1–4 to change widget width.</div><button id="addEmptySpace" type="button">+ Empty space</button><button id="addEmptyRow" type="button">+ Empty row</button><button id="compactMockupLayout" type="button">Compact layout</button></div><div class="mockup-grid" id="mockupGrid"></div>`;
+      document.body.appendChild(builder);
+      const grid=$('#mockupGrid');
+      entries.forEach(entry=>{for(let copy=1;copy<=entry.quantity;copy++)grid.appendChild(makeWidget(entry.card,copy,entry.quantity));});
+      addEndDropZone(grid);
+      bindGridDragAndDrop(grid);
+      restoreEnhancedStateMerge(grid);
+      bindEnhancedGridEvents(grid);
+      $('#closeMockup').onclick=()=>{saveEnhancedState(); builder.remove();};
+      $('#addEmptySpace').onclick=()=>{grid.insertBefore(createEmptySpace(),$('.mockup-grid-end-dropzone',grid));saveEnhancedStateSoon();};
+      $('#addEmptyRow').onclick=()=>{const end=$('.mockup-grid-end-dropzone',grid); for(let i=0;i<4;i++)grid.insertBefore(createEmptySpace(),end);saveEnhancedStateSoon();};
+      $('#compactMockupLayout').onclick=()=>{$$('.mockup-empty-space',grid).forEach(x=>x.remove());saveEnhancedStateSoon();};
+      bindExport(builder,grid);
+    };
+
+    function bindEnhancedGridEvents(grid){
+      if (grid.dataset.enhancedEventsBound === '1') return;
+      grid.dataset.enhancedEventsBound = '1';
+      grid.addEventListener('click', function(e){
+        const edit = e.target.closest('.enhanced-edit-title');
+        const duplicate = e.target.closest('.enhanced-duplicate-widget');
+        const remove = e.target.closest('.enhanced-delete-widget');
+        const widthBtn = e.target.closest('.mockup-width-button');
+        const emptyRemove = e.target.closest('.remove-empty-space');
+        if (edit) { e.preventDefault(); e.stopPropagation(); startInlineTitleEdit(edit.closest('.mockup-widget')); return; }
+        if (duplicate) { e.preventDefault(); e.stopPropagation(); duplicateEnhancedWidget(duplicate.closest('.mockup-widget')); return; }
+        if (remove) { e.preventDefault(); e.stopPropagation(); remove.closest('.mockup-widget')?.remove(); saveEnhancedStateSoon(); return; }
+        if (widthBtn) { e.preventDefault(); e.stopPropagation(); const widget=widthBtn.closest('.mockup-widget'); if(widget){setWidgetSpan(widget,widthBtn.dataset.span);saveEnhancedStateSoon();} return; }
+        if (emptyRemove) { e.preventDefault(); e.stopPropagation(); emptyRemove.closest('.mockup-empty-space')?.remove(); saveEnhancedStateSoon(); }
+      }, true);
+      grid.addEventListener('input', saveEnhancedStateSoon, true);
+      grid.addEventListener('change', saveEnhancedStateSoon, true);
+      grid.addEventListener('drop', () => setTimeout(saveEnhancedStateSoon, 100), true);
+      grid.addEventListener('dragend', () => setTimeout(saveEnhancedStateSoon, 100), true);
+    }
+
+    getLayout = function(grid){
+      return [...grid.children].filter(el=>el.classList.contains('mockup-widget')||el.classList.contains('mockup-empty-space')).map((el,index)=>{
+        if(el.classList.contains('mockup-empty-space'))return{type:'empty',index:index+1,span:clamp(el.dataset.columnSpan||1,1,4,1)};
+        const img=$('img',el);
+        let imageHtml='<div class="export-no-image">No image available</div>';
+        if(img){const clone=img.cloneNode(true); clone.src=img.src; clone.removeAttribute('loading'); clone.removeAttribute('srcset'); clone.removeAttribute('sizes'); clone.style.cssText='max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block;'; imageHtml=clone.outerHTML;}
+        return{type:'widget',index:index+1,title:$('h3',el)?.textContent?.trim()||`Widget ${index+1}`,originalTitle:getOriginalTitleFromWidget(el),notes:$('.widget-notes',el)?.value?.trim()||'',copyNumber:el.dataset.copyNumber||'',imageHtml,span:clamp(el.dataset.columnSpan,1,4,1)};
+      });
+    };
+
+    exportItems = function(layout){
+      let n=0;
+      return layout.map(item=>{
+        if(item.type==='empty')return'<div class="export-empty-space" aria-hidden="true"></div>';
+        n++;
+        const notes=item.notes?escapeHtml(item.notes).replaceAll('\n','<br>'):'<span class="empty-notes">No notes added.</span>';
+        const copy=item.copyNumber?`<span class="export-copy-label">Copy ${escapeHtml(item.copyNumber)}</span>`:'';
+        const originalBlock = item.originalTitle && item.originalTitle !== item.title ? `<div class="export-original-title" style="margin:-7px 0 12px;color:#6b7280;font-size:11px;font-style:italic;line-height:1.35;"><strong style="color:#4b5563;font-weight:800;">Original module:</strong> ${escapeHtml(item.originalTitle)}</div>` : '';
+        return `<article class="export-widget" style="grid-column:span ${item.span};"><div class="export-widget-header"><span class="export-widget-number">#${n}</span>${copy}</div><div class="export-image">${item.imageHtml}</div><div class="export-body"><h2>${escapeHtml(item.title)}</h2>${originalBlock}<div class="export-notes"><h3>Notes</h3><p>${notes}</p></div></div></article>`;
+      }).join('');
+    };
+
+    $('#clearSelectionBtn')?.addEventListener('click', () => localStorage.removeItem(ENHANCED_STORAGE_KEY));
+    setInterval(() => { const grid=$('#mockupGrid'); if(grid){$$('.mockup-widget',grid).forEach(enhanceWidget); saveEnhancedState();} }, 1500);
+  })();
+  /* === End Dashboard Builder enhancements === */
+
   document.addEventListener('DOMContentLoaded',()=>{initSearch(); initCards();}); if(document.readyState!=='loading'){initSearch(); initCards();}
 })();
 </script>
